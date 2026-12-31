@@ -1,0 +1,171 @@
+import "../src/UgcLocal.wang" as Local;
+import "Fixture.wang" as Fixture;
+
+const Header: string = "be.ugc.manifest/1\n";
+const Asset: string = "A\tassets/demo.bin\t3\n";
+const End: string = "E\n";
+const Seal: string = "Z\t1\t3\n";
+
+fn Chunk() -> string {
+    return "C\t0\t3\t" + Fixture.PayloadDigest + "\n";
+}
+
+fn NewImport(id: string, root: string) -> Local.LocalManifestImport {
+    return Local.CreateLocalManifestImport(Fixture.Plan(id, 1, root, Fixture.CatalogDigest), 1024);
+}
+
+fn Feed(session: Local.LocalManifestImport, line: string, expected: string) {
+    const data = line.AsBytes();
+    const step = session.FeedManifest(data, 0, data.Len());
+    AssertEq(step.Status, expected);
+    AssertEq(step.Consumed, data.Len());
+}
+
+fn StagePayload(session: Local.LocalManifestImport) {
+    Feed(session, Header, "RecordAccepted");
+    Feed(session, Asset, "RecordAccepted");
+    Feed(session, Chunk(), "ChunkRequired");
+    AssertEq(session.SupplyChunk("abc".AsBytes()), "Accepted");
+    Feed(session, End, "RecordAccepted");
+    Feed(session, Seal, "RecordAccepted");
+}
+
+@Test
+fn ExactStreamAndPayloadPrepareOnlyAtEof() {
+    const session = NewImport("stream-good", Fixture.ManifestDigest);
+    const wire = (Header + Asset + Chunk() + End + Seal).AsBytes();
+    var at: int32 = 0;
+    const header = session.FeedManifest(wire, at, wire.Len() - at);
+    AssertEq(header.Status, "RecordAccepted");
+    AssertEq(header.Consumed, Header.Len());
+    at += header.Consumed;
+    const asset = session.FeedManifest(wire, at, wire.Len() - at);
+    AssertEq(asset.Status, "RecordAccepted");
+    AssertEq(asset.Consumed, Asset.Len());
+    at += asset.Consumed;
+    const chunk = session.FeedManifest(wire, at, wire.Len() - at);
+    AssertEq(chunk.Status, "ChunkRequired");
+    AssertEq(chunk.Consumed, Chunk().Len());
+    at += chunk.Consumed;
+    const request = session.PendingChunk();
+    Assert(request.Valid);
+    AssertEq(request.Path, "assets/demo.bin");
+    AssertEq(request.Offset, 0);
+    AssertEq(request.ByteCount, 3);
+    AssertEq(request.Sha256, Fixture.PayloadDigest);
+    AssertEq(request.RecordOrdinal, 3);
+    AssertEq(session.SupplyChunk("abc".AsBytes()), "Accepted");
+    Assert(!session.PendingChunk().Valid);
+    AssertEq(request.Sha256, Fixture.PayloadDigest);
+    AssertEq(session.SupplyChunk("abc".AsBytes()), "InvalidState");
+    const ending = session.FeedManifest(wire, at, wire.Len() - at);
+    AssertEq(ending.Status, "RecordAccepted");
+    at += ending.Consumed;
+    const seal = session.FeedManifest(wire, at, wire.Len() - at);
+    AssertEq(seal.Status, "RecordAccepted");
+    at += seal.Consumed;
+    AssertEq(at, wire.Len());
+    AssertEq(session.ReceiptText(), "");
+    AssertEq(session.Finish(), "Prepared");
+    AssertEq(session.State(), "Prepared");
+    AssertEq(session.ReceiptText(),
+        "be.ugc.local-revision/1\nstream-good\t1\t\t" + Fixture.ManifestDigest +
+        "\t1\t3\nugc-pack\titems\t" + Fixture.CatalogDigest + "\n");
+    AssertEq(session.Finish(), "InvalidState");
+    Assert(session.Abort());
+    AssertEq(session.ReceiptText(), "");
+}
+
+@Test
+fn WrongBytesLeaveSamePendingRequestAndNoAdvance() {
+    const session = NewImport("stream-retry", Fixture.ManifestDigest);
+    Feed(session, Header, "RecordAccepted");
+    Feed(session, Asset, "RecordAccepted");
+    Feed(session, Chunk(), "ChunkRequired");
+    const retry = session.FeedManifest(End.AsBytes(), 0, End.Len());
+    AssertEq(retry.Status, "ChunkPending");
+    AssertEq(retry.Consumed, 0);
+    AssertEq(session.Finish(), "ChunkPending");
+    AssertEq(session.SupplyChunk("ab".AsBytes()), "ChunkMismatch");
+    AssertEq(session.SupplyChunk("abd".AsBytes()), "ChunkMismatch");
+    AssertEq(session.PendingChunk().RecordOrdinal, 3);
+    AssertEq(session.PendingChunk().Offset, 0);
+    AssertEq(session.PendingChunk().Sha256, Fixture.PayloadDigest);
+    AssertEq(session.ReceiptText(), "");
+    AssertEq(session.SupplyChunk("abc".AsBytes()), "Accepted");
+    Feed(session, End, "RecordAccepted");
+    Feed(session, Seal, "RecordAccepted");
+    AssertEq(session.Finish(), "Prepared");
+}
+
+@Test
+fn TerminalMalformedAndTrailingDiscardPreparedPrefix() {
+    const malformed = NewImport("stream-malformed", Fixture.ManifestDigest);
+    Feed(malformed, Header, "RecordAccepted");
+    Feed(malformed, Asset, "RecordAccepted");
+    Feed(malformed, Chunk(), "ChunkRequired");
+    AssertEq(malformed.SupplyChunk("abc".AsBytes()), "Accepted");
+    const malformedStep = malformed.FeedManifest("E\r\n".AsBytes(), 0, 3);
+    AssertEq(malformedStep.Status, "Failed");
+    AssertEq(malformedStep.Consumed, 2);
+    AssertEq(malformed.Error(), "InvalidByte");
+    AssertEq(malformed.State(), "Rejected");
+    AssertEq(malformed.ReceiptText(), "");
+    Assert(!malformed.PendingChunk().Valid);
+    AssertEq(malformed.SupplyChunk("abc".AsBytes()), "InvalidState");
+    const trailing = NewImport("stream-trailing", Fixture.ManifestDigest);
+    StagePayload(trailing);
+    const bad = trailing.FeedManifest("X".AsBytes(), 0, 1);
+    AssertEq(bad.Status, "Failed");
+    AssertEq(bad.Consumed, 0);
+    AssertEq(trailing.Error(), "TrailingData");
+    AssertEq(trailing.ReceiptText(), "");
+    AssertEq(trailing.Finish(), "InvalidState");
+}
+
+@Test
+fn WrongDigestIncompleteEofAndPlanQuotaNeverPrepare() {
+    const badRoot = NewImport("stream-wrong",
+        "0000000000000000000000000000000000000000000000000000000000000000");
+    StagePayload(badRoot);
+    AssertEq(badRoot.Finish(), "Failed");
+    AssertEq(badRoot.Error(), "ManifestMismatch");
+    AssertEq(badRoot.ReceiptText(), "");
+    const short = NewImport("stream-short", Fixture.ManifestDigest);
+    Feed(short, Header, "RecordAccepted");
+    AssertEq(short.Finish(), "Failed");
+    AssertEq(short.Error(), "UnexpectedEnd");
+    AssertEq(short.ReceiptText(), "");
+    const quota = NewImport("stream-quota", Fixture.ManifestDigest);
+    Feed(quota, Header, "RecordAccepted");
+    Feed(quota, "A\tassets/demo.bin\t4\n", "Failed");
+    AssertEq(quota.Error(), "PlanAssetMismatch");
+    AssertEq(quota.ReceiptText(), "");
+}
+
+@Test
+fn InvalidAndFragmentedWindowsAbortWithoutPublication() {
+    const invalid = Local.CreateLocalManifestImport(Fixture.Plan("../escaped", 1, Fixture.ManifestDigest, Fixture.CatalogDigest), 1024);
+    AssertEq(invalid.State(), "Invalid");
+    AssertEq(invalid.ReceiptText(), "");
+    AssertEq(invalid.FeedManifest(Header.AsBytes(), 0, Header.Len()).Status, "InvalidState");
+    const invalidBudget = Local.CreateLocalManifestImport(Fixture.Plan("valid-id", 1, Fixture.ManifestDigest, Fixture.CatalogDigest), 0);
+    AssertEq(invalidBudget.State(), "Invalid");
+    const session = NewImport("stream-fragmented", Fixture.ManifestDigest);
+    const header = ("!" + Header + "?").AsBytes();
+    AssertEq(session.FeedManifest(header, -1, 1).Status, "InvalidWindow");
+    AssertEq(session.FeedManifest(header, 1, 999).Status, "InvalidWindow");
+    const partial = session.FeedManifest(header, 1, 2);
+    AssertEq(partial.Status, "NeedMore");
+    AssertEq(partial.Consumed, 2);
+    const complete = session.FeedManifest(header, 3, Header.Len() - 2);
+    AssertEq(complete.Status, "RecordAccepted");
+    AssertEq(complete.Consumed, Header.Len() - 2);
+    Feed(session, Asset, "RecordAccepted");
+    Feed(session, Chunk(), "ChunkRequired");
+    Assert(session.Abort());
+    AssertEq(session.State(), "Aborted");
+    Assert(!session.PendingChunk().Valid);
+    AssertEq(session.SupplyChunk("abc".AsBytes()), "InvalidState");
+    AssertEq(session.ReceiptText(), "");
+}

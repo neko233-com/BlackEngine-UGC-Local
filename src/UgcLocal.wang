@@ -257,3 +257,238 @@ pub fn CreateLocalImportTransaction(plan: LocalImportPlan) -> LocalImportTransac
         CatalogDigest: plan.CatalogIndexSha256, Builder: UgcCore.CreateContentManifestBuilder()
     };
 }
+
+// Optional in-memory stream composition. Own the actual Core reader and
+// existing Local transaction; never accept caller-constructed descriptors.
+// Payload bytes remain caller-owned; this is not a CAS or filesystem importer.
+pub class LocalManifestChunkRequest {
+    readonly Valid: bool;
+    readonly Path: string;
+    readonly Offset: int64;
+    readonly ByteCount: int64;
+    readonly Sha256: string;
+    readonly RecordOrdinal: int64;
+}
+
+pub class LocalManifestImportStep {
+    readonly Status: string;
+    readonly Consumed: int32;
+}
+
+fn LocalManifestReply(status: string, consumed: int32) -> LocalManifestImportStep {
+    return new LocalManifestImportStep { Status: status, Consumed: consumed };
+}
+
+fn EmptyLocalManifestChunk() -> LocalManifestChunkRequest {
+    return new LocalManifestChunkRequest {
+        Valid: false, Path: "", Offset: 0, ByteCount: 0, Sha256: "", RecordOrdinal: 0
+    };
+}
+
+// Single-owner and no concurrent payload/reader mutation. Phase: 1 Open,
+// 2 Prepared, 3 Rejected, 4 Aborted, 0 Invalid. Processing is fail-closed
+// after an interrupted operation; no receipt or further effects are exposed.
+pub class LocalManifestImport {
+    private Phase: int32;
+    private Processing: bool;
+    private ErrorCode: string;
+    private ExpectedDigest: string;
+    private ExpectedAssets: int64;
+    private ExpectedBytes: int64;
+    private CurrentAssetPath: string;
+    private Pending: LocalManifestChunkRequest;
+    private Reader: UgcCore.ContentManifestExchangeReader;
+    private Transaction: LocalImportTransaction;
+
+    pub fn State() -> string {
+        if (self.Processing) { return "Interrupted"; }
+        if (self.Phase == 1) { return "Open"; }
+        if (self.Phase == 2) { return "Prepared"; }
+        if (self.Phase == 3) { return "Rejected"; }
+        if (self.Phase == 4) { return "Aborted"; }
+        return "Invalid";
+    }
+
+    pub fn Error() -> string {
+        if (self.Processing) { return "Interrupted"; }
+        if (self.Phase == 0) { return "InvalidConfiguration"; }
+        return self.ErrorCode;
+    }
+
+    pub fn PendingChunk() -> LocalManifestChunkRequest {
+        if (self.Phase != 1 || self.Processing || !self.Pending.Valid) { return EmptyLocalManifestChunk(); }
+        // Detached readonly request; the caller cannot substitute it.
+        return new LocalManifestChunkRequest {
+            Valid: true, Path: self.Pending.Path, Offset: self.Pending.Offset, ByteCount: self.Pending.ByteCount,
+            Sha256: self.Pending.Sha256, RecordOrdinal: self.Pending.RecordOrdinal
+        };
+    }
+
+    fn Reject(code: string) {
+        self.Phase = 3;
+        self.ErrorCode = code;
+        self.Transaction.Abort();
+        self.Pending = EmptyLocalManifestChunk();
+        self.CurrentAssetPath = "";
+    }
+
+    // Consume at most one admitted record per call, with exact Core cursor.
+    // ChunkPending refuses input before consumption. A successful metadata
+    // record is still provisional; no receipt or physical mutation here.
+    pub fn FeedManifest(input: bytes, start: int32, count: int32) -> LocalManifestImportStep {
+        if (self.Phase != 1 || self.Processing) { return LocalManifestReply("InvalidState", 0); }
+        if (self.Pending.Valid) { return LocalManifestReply("ChunkPending", 0); }
+        self.Processing = true;
+        const step = self.Reader.FeedUntilRecord(input, start, count);
+        if (step.Status == "InvalidWindow" || step.Status == "NeedMore" || step.Status == "AwaitingFinish") {
+            self.Processing = false;
+            return LocalManifestReply(step.Status, step.Consumed);
+        }
+        if (step.Status != "RecordReady") {
+            var code = self.Reader.Error();
+            if (code == "") { code = "ReaderState"; }
+            self.Reject(code);
+            self.Processing = false;
+            return LocalManifestReply("Failed", step.Consumed);
+        }
+        const record = self.Reader.ReadPendingRecord();
+        if (!record.Valid || record.ExpectedManifestSha256 != self.ExpectedDigest) {
+            self.Reject("ReaderState");
+            self.Processing = false;
+            return LocalManifestReply("Failed", step.Consumed);
+        }
+        if (record.Kind == UgcCore.UgcManifestRecordKind.AssetBegin) {
+            if (!self.Transaction.BeginAsset(record.Path, record.AssetByteCount)) {
+                self.Reject("PlanAssetMismatch");
+                self.Processing = false;
+                return LocalManifestReply("Failed", step.Consumed);
+            }
+            self.CurrentAssetPath = record.Path;
+        } else if (record.Kind == UgcCore.UgcManifestRecordKind.Chunk) {
+            if (self.CurrentAssetPath == "" || record.ChunkOffset != self.Transaction.PendingOffset()) {
+                self.Reject("ChunkState");
+                self.Processing = false;
+                return LocalManifestReply("Failed", step.Consumed);
+            }
+            self.Pending = new LocalManifestChunkRequest {
+                Valid: true, Path: self.CurrentAssetPath, Offset: record.ChunkOffset,
+                ByteCount: record.ChunkByteCount, Sha256: record.ChunkSha256,
+                RecordOrdinal: record.RecordOrdinal
+            };
+            self.Processing = false;
+            return LocalManifestReply("ChunkRequired", step.Consumed);
+        } else if (record.Kind == UgcCore.UgcManifestRecordKind.AssetEnd) {
+            if (!self.Transaction.EndAsset()) {
+                self.Reject("AssetIncomplete");
+                self.Processing = false;
+                return LocalManifestReply("Failed", step.Consumed);
+            }
+            self.CurrentAssetPath = "";
+        } else if (record.Kind == UgcCore.UgcManifestRecordKind.Seal) {
+            if (record.AssetCount != self.ExpectedAssets || record.TotalBytes != self.ExpectedBytes) {
+                self.Reject("PlanTotalsMismatch");
+                self.Processing = false;
+                return LocalManifestReply("Failed", step.Consumed);
+            }
+        } else if (record.Kind != UgcCore.UgcManifestRecordKind.Header) {
+            self.Reject("ReaderState");
+            self.Processing = false;
+            return LocalManifestReply("Failed", step.Consumed);
+        }
+        self.Processing = false;
+        return LocalManifestReply("RecordAccepted", step.Consumed);
+    }
+
+    // Use only internally owned descriptor. Wrong bytes leave the request
+    // intact for retry and never advance Local's verified payload builder.
+    pub fn SupplyChunk(payload: bytes) -> string {
+        if (self.Phase != 1 || self.Processing || !self.Pending.Valid) { return "InvalidState"; }
+        self.Processing = true;
+        if (!self.Transaction.AcceptChunk(self.Pending.Offset, self.Pending.ByteCount, self.Pending.Sha256, payload)) {
+            self.Processing = false;
+            return "ChunkMismatch";
+        }
+        self.Pending = EmptyLocalManifestChunk();
+        self.Processing = false;
+        return "Accepted";
+    }
+
+    // Caller signals trusted actual EOF. Preparation requires both the
+    // descriptor stream commitment and all actual supplied payload bytes.
+    // A pending chunk is ordinary backpressure; incomplete EOF is terminal.
+    pub fn Finish() -> string {
+        if (self.Phase != 1 || self.Processing) { return "InvalidState"; }
+        if (self.Pending.Valid) { return "ChunkPending"; }
+        self.Processing = true;
+        if (!self.Reader.Finish()) {
+            var code = self.Reader.Error();
+            if (code == "") { code = "ReaderState"; }
+            self.Reject(code);
+            self.Processing = false;
+            return "Failed";
+        }
+        if (self.Reader.ContentSha256() != self.ExpectedDigest || self.Reader.AssetCount() != self.ExpectedAssets ||
+            self.Reader.TotalBytes() != self.ExpectedBytes) {
+            self.Reject("PlanTotalsMismatch");
+            self.Processing = false;
+            return "Failed";
+        }
+        const prepared = self.Transaction.Prepare();
+        if (prepared != "Prepared") {
+            self.Reject(prepared);
+            self.Processing = false;
+            return "Failed";
+        }
+        self.Phase = 2;
+        self.Processing = false;
+        return "Prepared";
+    }
+
+    pub fn Abort() -> bool {
+        if (self.Processing || (self.Phase != 1 && self.Phase != 2)) { return false; }
+        self.Processing = true;
+        if (!self.Transaction.Abort()) {
+            self.Reject("TransactionState");
+            self.Processing = false;
+            return false;
+        }
+        self.Phase = 4;
+        self.Pending = EmptyLocalManifestChunk();
+        self.CurrentAssetPath = "";
+        self.Processing = false;
+        return true;
+    }
+
+    // A prepared receipt text is metadata only. This composition deliberately
+    // has no publication method; trusted AssetLibrary storage/receipt effects
+    // must be independently integrated and qualified.
+    pub fn ReceiptText() -> string {
+        if (self.Phase != 2 || self.Processing) { return ""; }
+        return self.Transaction.ReceiptText();
+    }
+}
+
+pub fn CreateLocalManifestImport(plan: LocalImportPlan, maximumWireBytes: int64) -> LocalManifestImport {
+    const valid = IsValidLocalImportPlan(plan) && maximumWireBytes > 0 &&
+        maximumWireBytes <= UgcCore.ManifestExchangeMaximumWireBytes();
+    if (!valid) {
+        // Do not retain any supplied invalid plan fields.
+        const empty = new LocalImportPlan {
+            LocalPackageId: "", PublicAuthorId: "", Revision: 0, ManifestSha256: "",
+            AssetCount: 0, TotalBytes: 0, CatalogPackageName: "", CatalogGroupName: "", CatalogIndexSha256: ""
+        };
+        return new LocalManifestImport {
+            Phase: 0, Processing: false, ErrorCode: "", ExpectedDigest: "", ExpectedAssets: 0,
+            ExpectedBytes: 0, CurrentAssetPath: "", Pending: EmptyLocalManifestChunk(),
+            Reader: UgcCore.CreateManifestExchangePullReader("", 0),
+            Transaction: CreateLocalImportTransaction(empty)
+        };
+    }
+    return new LocalManifestImport {
+        Phase: 1, Processing: false, ErrorCode: "", ExpectedDigest: plan.ManifestSha256,
+        ExpectedAssets: plan.AssetCount, ExpectedBytes: plan.TotalBytes,
+        CurrentAssetPath: "", Pending: EmptyLocalManifestChunk(),
+        Reader: UgcCore.CreateManifestExchangePullReader(plan.ManifestSha256, maximumWireBytes),
+        Transaction: CreateLocalImportTransaction(plan)
+    };
+}

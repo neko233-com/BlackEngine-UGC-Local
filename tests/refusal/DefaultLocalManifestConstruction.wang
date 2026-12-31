@@ -1,0 +1,5 @@
+import "../../src/UgcLocal.wang" as Local;
+fn main() {
+    const session = new Local.LocalManifestImport {};
+    if (session.ReceiptText() != "") { Panic("Uninitialized stream admitted"); }
+}
