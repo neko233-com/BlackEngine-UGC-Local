@@ -1,0 +1,6 @@
+import "../../src/UgcLocal.wang" as Local;
+fn main() {
+    const plan = new Local.LocalImportPlan { LocalPackageId: "sample", PublicAuthorId: "", Revision: 1, ManifestSha256: "", AssetCount: 1, TotalBytes: 3, CatalogPackageName: "ugc-pack", CatalogGroupName: "items", CatalogIndexSha256: "" };
+    const transaction = Local.CreateLocalImportTransaction(plan);
+    transaction.Phase = 2;
+}

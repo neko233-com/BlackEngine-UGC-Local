@@ -1,0 +1,8 @@
+version = 3
+
+[[packages]]
+name = "UgcCore"
+git = "https://github.com/neko233-com/BlackEngine-UGC-Core"
+selector = "branch"
+tag = "main"
+commit = "a9c7bcd7b83e22dd4a6da37683d3707dad63b277"

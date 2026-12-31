@@ -1,0 +1,5 @@
+import "../../src/UgcLocal.wang" as Local;
+fn main() {
+    const transaction = new Local.LocalImportTransaction {};
+    if (transaction.BeginAsset("asset", 0) || transaction.Prepare() == "Prepared") { Panic("Uninitialized transaction admitted"); }
+}

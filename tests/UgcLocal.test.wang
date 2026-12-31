@@ -1,0 +1,77 @@
+import "../src/UgcLocal.wang" as Local;
+import "Fixture.wang" as Fixture;
+
+@Test
+fn PlanAndHashedPhysicalPath() {
+    const invalid = Local.CreateLocalImportTransaction(Fixture.Plan("../escaped", 1, Fixture.ManifestDigest, Fixture.CatalogDigest));
+    AssertEq(invalid.State(), "Invalid");
+    AssertEq(invalid.ReceiptPath(), "");
+    Assert(!invalid.BeginAsset("asset", 0));
+    const wrongRevision = Local.CreateLocalImportTransaction(Fixture.Plan("valid-id", 0, Fixture.ManifestDigest, Fixture.CatalogDigest));
+    AssertEq(wrongRevision.State(), "Invalid");
+    const deviceNamedId = Local.CreateLocalImportTransaction(Fixture.Plan("con", 1, Fixture.ManifestDigest, Fixture.CatalogDigest));
+    AssertEq(deviceNamedId.State(), "Open");
+    AssertEq(deviceNamedId.ReceiptPath(), "ugc-revisions/89a9fca3a00990838d178ce238b9b9c2cacc20111cc2e6aa4e59eb57a5f9fecb/1.ugcr");
+}
+
+@Test
+fn VerifiedChunksRefusalAndResume() {
+    const transaction = Local.CreateLocalImportTransaction(Fixture.Plan("local-resume", 1, Fixture.ManifestDigest, Fixture.CatalogDigest));
+    Assert(!transaction.BeginAsset("assets/demo.bin", 4));
+    Assert(!transaction.BeginAsset("../demo.bin", 3));
+    Assert(transaction.BeginAsset("assets/demo.bin", 3));
+    Assert(!transaction.AcceptChunk(0, 3, Fixture.PayloadDigest, "abd".AsBytes()));
+    Assert(!transaction.AcceptChunk(1, 3, Fixture.PayloadDigest, "abc".AsBytes()));
+    Assert(!transaction.AcceptChunk(0, 2, Fixture.PayloadDigest, "abc".AsBytes()));
+    AssertEq(transaction.PendingOffset(), 0);
+    Assert(!transaction.EndAsset());
+    AssertEq(transaction.Prepare(), "Incomplete");
+    Assert(transaction.AcceptChunk(0, 3, Fixture.PayloadDigest, "abc".AsBytes()));
+    AssertEq(transaction.PendingOffset(), 3);
+    Assert(!transaction.AcceptChunk(0, 3, Fixture.PayloadDigest, "abc".AsBytes()));
+    Assert(transaction.EndAsset());
+    AssertEq(transaction.CompletedAssets(), 1);
+    AssertEq(transaction.CompletedBytes(), 3);
+    Assert(!transaction.BeginAsset("another", 0));
+    AssertEq(transaction.Prepare(), "Prepared");
+    AssertEq(transaction.ReceiptText(),
+        "be.ugc.local-revision/1\nlocal-resume\t1\t\t" + Fixture.ManifestDigest +
+        "\t1\t3\nugc-pack\titems\t" + Fixture.CatalogDigest + "\n");
+}
+
+@Test
+fn ManifestMismatchRetiresTransaction() {
+    const transaction = Local.CreateLocalImportTransaction(Fixture.Plan("local-wrong-root", 1,
+        "0000000000000000000000000000000000000000000000000000000000000000", Fixture.CatalogDigest));
+    Assert(transaction.BeginAsset("assets/demo.bin", 3));
+    Assert(transaction.AcceptChunk(0, 3, Fixture.PayloadDigest, "abc".AsBytes()));
+    Assert(transaction.EndAsset());
+    AssertEq(transaction.Prepare(), "ManifestMismatch");
+    AssertEq(transaction.State(), "Rejected");
+    AssertEq(transaction.ReceiptText(), "");
+    Assert(!transaction.BeginAsset("retry", 0));
+    AssertEq(transaction.Prepare(), "InvalidState");
+}
+
+@Test
+fn AbortNeverReopens() {
+    const transaction = Local.CreateLocalImportTransaction(Fixture.Plan("local-abort", 1, Fixture.ManifestDigest, Fixture.CatalogDigest));
+    Assert(transaction.BeginAsset("assets/demo.bin", 3));
+    Assert(transaction.Abort());
+    AssertEq(transaction.State(), "Aborted");
+    Assert(!transaction.AcceptChunk(0, 3, Fixture.PayloadDigest, "abc".AsBytes()));
+    Assert(!transaction.EndAsset());
+    Assert(!transaction.Abort());
+    AssertEq(transaction.ReceiptText(), "");
+}
+
+@Test
+fn CatalogBindingIsExactAndBounded() {
+    Assert(Local.MatchesAssetLibraryIndex("ugc-pack", "items", Fixture.CatalogDigest, Fixture.Catalog));
+    Assert(!Local.MatchesAssetLibraryIndex("other", "items", Fixture.CatalogDigest, Fixture.Catalog));
+    Assert(!Local.MatchesAssetLibraryIndex("ugc-pack", "other", Fixture.CatalogDigest, Fixture.Catalog));
+    Assert(!Local.MatchesAssetLibraryIndex("con", "items", Fixture.CatalogDigest, Fixture.Catalog));
+    Assert(!Local.MatchesAssetLibraryIndex("ugc-pack", "items", Fixture.CatalogDigest, Fixture.Catalog.Replace("\n", "\r\n")));
+    Assert(!Local.MatchesAssetLibraryIndex("ugc-pack", "items", Fixture.CatalogDigest, Fixture.AlternateCatalog));
+    Assert(Local.MatchesAssetLibraryIndex("ugc-pack", "items", Fixture.AlternateCatalogDigest, Fixture.AlternateCatalog));
+}

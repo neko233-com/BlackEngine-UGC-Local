@@ -1,0 +1,90 @@
+import "../src/UgcLocal.wang" as Local;
+import "Fixture.wang" as Fixture;
+
+fn CreateDirectory(transaction: Local.LocalImportTransaction) {
+    const result = Sys.FsMkdirAll(transaction.ReceiptDirectory());
+    Assert(Json.AsBool(Json.Get(result, "ok")));
+}
+
+fn ReadExact(transaction: Local.LocalImportTransaction) {
+    const result = Sys.FsReadHexLimited(transaction.ReceiptPath(), 4096);
+    Assert(Json.AsBool(Json.Get(result, "ok")));
+    AssertEq(Json.AsString(Json.Get(result, "value")), Crypto.HexEncode(transaction.ReceiptText()));
+}
+
+@Test
+fn ExclusiveRevisionPublicationAndReadback() {
+    const transaction = Local.CreateLocalImportTransaction(Fixture.Plan("local-publish", 1, Fixture.ManifestDigest, Fixture.CatalogDigest));
+    Fixture.Fill(transaction);
+    CreateDirectory(transaction);
+    AssertEq(transaction.PublishPrepared(Fixture.AlternateCatalog), "CatalogMismatch");
+    AssertEq(transaction.State(), "Prepared");
+    AssertEq(transaction.ReconcilePrepared(Fixture.Catalog), "NotFound");
+    AssertEq(transaction.PublishPrepared(Fixture.Catalog), "Published");
+    AssertEq(transaction.State(), "Committed");
+    ReadExact(transaction);
+    AssertEq(transaction.PublishPrepared(Fixture.Catalog), "InvalidState");
+    Assert(!transaction.Abort());
+}
+
+@Test
+fn DuplicateAndConflictingReceiptNeverOverwrites() {
+    const first = Local.CreateLocalImportTransaction(Fixture.Plan("local-conflict", 1, Fixture.ManifestDigest, Fixture.CatalogDigest));
+    Fixture.Fill(first);
+    CreateDirectory(first);
+    AssertEq(first.PublishPrepared(Fixture.Catalog), "Published");
+
+    const duplicate = Local.CreateLocalImportTransaction(Fixture.Plan("local-conflict", 1, Fixture.ManifestDigest, Fixture.CatalogDigest));
+    Fixture.Fill(duplicate);
+    AssertEq(duplicate.PublishPrepared(Fixture.Catalog), "AlreadyExists");
+    AssertEq(duplicate.State(), "Prepared");
+    AssertEq(duplicate.ReconcilePrepared(Fixture.Catalog), "Confirmed");
+    AssertEq(duplicate.State(), "Committed");
+
+    const conflicting = Local.CreateLocalImportTransaction(Fixture.Plan("local-conflict", 1, Fixture.ManifestDigest, Fixture.AlternateCatalogDigest));
+    Fixture.Fill(conflicting);
+    AssertEq(conflicting.PublishPrepared(Fixture.AlternateCatalog), "AlreadyExists");
+    AssertEq(conflicting.ReconcilePrepared(Fixture.AlternateCatalog), "Conflict");
+    Assert(conflicting.Abort());
+    ReadExact(first);
+}
+
+@Test
+fn WriteCapabilityRefusalRetainsPreparedState() {
+    const transaction = Local.CreateLocalImportTransaction(Fixture.Plan("local-denied", 1, Fixture.ManifestDigest, Fixture.CatalogDigest));
+    Fixture.Fill(transaction);
+    CreateDirectory(transaction);
+    const revoked = Sys.FsRevoke("write");
+    const status = transaction.PublishPrepared(Fixture.Catalog);
+    const restored = Sys.FsGrant("write");
+    Assert(Json.AsBool(Json.Get(revoked, "ok")));
+    Assert(Json.AsBool(Json.Get(restored, "ok")));
+    AssertEq(status, "PermissionDenied");
+    AssertEq(transaction.State(), "Prepared");
+    AssertEq(transaction.ReconcilePrepared(Fixture.Catalog), "NotFound");
+    Assert(transaction.Abort());
+}
+
+@Test
+fn RedirectedReceiptDirectoryRefused() {
+    const transaction = Local.CreateLocalImportTransaction(Fixture.Plan("local-redirect", 1, Fixture.ManifestDigest, Fixture.CatalogDigest));
+    Fixture.Fill(transaction);
+    const root = Sys.FsMkdirAll("ugc-revisions");
+    Assert(Json.AsBool(Json.Get(root, "ok")));
+    const target = Sys.FsMkdirAll("ugc-test-alias-target");
+    Assert(Json.AsBool(Json.Get(target, "ok")));
+    // A POSIX symlink target is relative to the link's parent, not the
+    // Wang project root. Use the actual fixture sandbox's absolute target
+    // so this checks a live redirected ancestor rather than a dangling alias.
+    const rootResult = Sys.FsRoot();
+    Assert(Json.AsBool(Json.Get(rootResult, "ok")));
+    const sandboxRoot = Json.AsString(Json.Get(rootResult, "value"));
+    Assert(sandboxRoot != "");
+    const alias = Sys.FsSymlink(sandboxRoot + "/ugc-test-alias-target", transaction.ReceiptDirectory());
+    Assert(Json.AsBool(Json.Get(alias, "ok")));
+    AssertEq(transaction.PublishPrepared(Fixture.Catalog), "SandboxViolation");
+    AssertEq(transaction.State(), "Prepared");
+    const untouched = Sys.FsReadHexLimited("ugc-test-alias-target/1.ugcr", 4096);
+    Assert(!Json.AsBool(Json.Get(untouched, "ok")));
+    AssertEq(Json.AsString(Json.Get(untouched, "kind")), "NotFound");
+}

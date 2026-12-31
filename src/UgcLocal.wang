@@ -1,0 +1,259 @@
+import UgcCore;
+
+// Caller owns a trusted local import plan. The reference and catalog digest
+// are commitments to data, not authorization or proof of installed bytes.
+pub class LocalImportPlan {
+    readonly LocalPackageId: string;
+    readonly PublicAuthorId: string;
+    readonly Revision: int64;
+    readonly ManifestSha256: string;
+    readonly AssetCount: int64;
+    readonly TotalBytes: int64;
+    readonly CatalogPackageName: string;
+    readonly CatalogGroupName: string;
+    readonly CatalogIndexSha256: string;
+}
+
+fn IsCatalogSymbol(value: string) -> bool {
+    const length = value.Len();
+    if (length < 1 || length > 64) { return false; }
+    const data = value.AsBytes();
+    if (data.Len() != length) { return false; }
+    var index: int32 = 0;
+    while (index < length) {
+        const digit = data[index] as int32;
+        const letter = digit >= 97 && digit <= 122;
+        if (!letter && (index == 0 || !((digit >= 48 && digit <= 57) || digit == 45 || digit == 95))) {
+            return false;
+        }
+        index = index + 1;
+    }
+    // Same reserved device-name restriction for AssetLibrary package/group names.
+    return UgcCore.IsPortableAssetPath(value);
+}
+
+pub fn IsValidLocalImportPlan(plan: LocalImportPlan) -> bool {
+    return UgcCore.IsOpaqueIdentifier(plan.LocalPackageId) &&
+        (plan.PublicAuthorId == "" || UgcCore.IsOpaqueIdentifier(plan.PublicAuthorId)) &&
+        plan.Revision > 0 && UgcCore.IsSha256Digest(plan.ManifestSha256) &&
+        plan.AssetCount > 0 && plan.AssetCount <= UgcCore.ManifestMaximumAssets() &&
+        plan.TotalBytes >= 0 && plan.TotalBytes <= UgcCore.ManifestMaximumBytes() &&
+        IsCatalogSymbol(plan.CatalogPackageName) && IsCatalogSymbol(plan.CatalogGroupName) &&
+        UgcCore.IsSha256Digest(plan.CatalogIndexSha256);
+}
+
+// Binding check on a bounded canonical index already parsed and verified by
+// the authorized existing AssetLibrary adapter. Does not replace its WAL1
+// parser, whole-file checks, GUID mapping, source/object containment or CAS.
+pub fn MatchesAssetLibraryIndex(packageName: string, groupName: string, digest: string, indexText: string) -> bool {
+    if (!IsCatalogSymbol(packageName) || !IsCatalogSymbol(groupName) ||
+        !UgcCore.IsSha256Digest(digest) || indexText.Len() < 1 || indexText.Len() > 1048576) { return false; }
+    const raw = indexText.AsBytes();
+    if (raw.Len() != indexText.Len() || raw.Len() > 1048576) { return false; }
+    var offset: int32 = 0;
+    while (offset < raw.Len()) {
+        const value = raw[offset] as int32;
+        if (value != 9 && value != 10 && (value < 32 || value > 126)) { return false; }
+        offset = offset + 1;
+    }
+    const prefix = "WAL1\t" + packageName + "\t" + groupName + "\t";
+    if (!indexText.StartsWith(prefix) || !indexText.EndsWith("\n") ||
+        indexText.IndexOf("\r") >= 0 || indexText.IndexOf("\n") <= prefix.Len()) { return false; }
+    return Crypto.Sha256(indexText) == digest;
+}
+
+fn CanonicalReceiptDirectory(packageId: string) -> string {
+    // The caller's opaque ID is never passed to a filesystem API as a path.
+    const key = Crypto.Sha256("be.ugc.local-id/1\n" + packageId);
+    return "ugc-revisions/" + key;
+}
+
+fn CheckPlainDirectory(path: string) -> string {
+    const result = Sys.FsStat(path, false);
+    if (!Json.AsBool(Json.Get(result, "ok"))) {
+        const kind = Json.AsString(Json.Get(result, "kind"));
+        if (kind == "") { return "IoError"; }
+        return kind;
+    }
+    const info = Json.Get(result, "value");
+    if (Json.AsBool(Json.Get(info, "is_symlink")) || !Json.AsBool(Json.Get(info, "is_dir"))) {
+        return "SandboxViolation";
+    }
+    return "";
+}
+
+// Single-owner session, never share mutable fields or payloads concurrently.
+// Separate physical asset handling uses the existing AssetLibrary adapter.
+pub class LocalImportTransaction {
+    private Phase: int32;
+    private PackageId: string;
+    private AuthorId: string;
+    private Revision: int64;
+    private ExpectedManifest: string;
+    private ExpectedCount: int64;
+    private ExpectedBytes: int64;
+    private CatalogPackage: string;
+    private CatalogGroup: string;
+    private CatalogDigest: string;
+    private Builder: UgcCore.ContentManifestBuilder;
+
+    pub fn State() -> string {
+        if (self.Phase == 1) { return "Open"; }
+        if (self.Phase == 2) { return "Prepared"; }
+        if (self.Phase == 3) { return "Committed"; }
+        if (self.Phase == 4) { return "Aborted"; }
+        if (self.Phase == 5) { return "Rejected"; }
+        if (self.Phase == 6) { return "CommitUncertain"; }
+        return "Invalid";
+    }
+
+    pub fn BeginAsset(path: string, byteCount: int64) -> bool {
+        if (self.Phase != 1 || byteCount < 0 ||
+            self.Builder.AssetCount() >= self.ExpectedCount ||
+            byteCount > self.ExpectedBytes - self.Builder.TotalBytes()) { return false; }
+        return self.Builder.BeginAsset(path, byteCount);
+    }
+
+    // No raw path reaches a filesystem here. The caller supplies the same
+    // independently staged/verified CAS bytes under its single-owner adapter.
+    // Refused descriptors never advance the manifest; payload is not retained.
+    pub fn AcceptChunk(offset: int64, byteCount: int64, digest: string, payload: bytes) -> bool {
+        if (self.Phase != 1 || offset != self.Builder.PendingOffset() ||
+            !UgcCore.VerifyChunkBytes(payload, byteCount, digest)) { return false; }
+        return self.Builder.AppendChunk(offset, byteCount, digest);
+    }
+
+    pub fn EndAsset() -> bool {
+        if (self.Phase != 1) { return false; }
+        return self.Builder.EndAsset();
+    }
+
+    pub fn Prepare() -> string {
+        if (self.Phase != 1) { return "InvalidState"; }
+        if (self.Builder.AssetCount() != self.ExpectedCount ||
+            self.Builder.TotalBytes() != self.ExpectedBytes || !self.Builder.Seal()) {
+            return "Incomplete";
+        }
+        if (self.Builder.ContentSha256() != self.ExpectedManifest) {
+            self.Phase = 5;
+            return "ManifestMismatch";
+        }
+        self.Phase = 2;
+        return "Prepared";
+    }
+
+    pub fn Abort() -> bool {
+        // A potentially committed filesystem operation needs reconciliation
+        // before abort/retry; abort never erases an existing receipt or CAS.
+        if (self.Phase != 1 && self.Phase != 2) { return false; }
+        self.Phase = 4;
+        return true;
+    }
+
+    pub fn CompletedAssets() -> int64 {
+        if (self.Phase == 0) { return 0; }
+        return self.Builder.AssetCount();
+    }
+    pub fn CompletedBytes() -> int64 {
+        if (self.Phase == 0) { return 0; }
+        return self.Builder.TotalBytes();
+    }
+    pub fn PendingOffset() -> int64 {
+        if (self.Phase != 1) { return 0; }
+        return self.Builder.PendingOffset();
+    }
+
+    pub fn ReceiptDirectory() -> string {
+        if (self.Phase == 0) { return ""; }
+        return CanonicalReceiptDirectory(self.PackageId);
+    }
+
+    pub fn ReceiptPath() -> string {
+        if (self.Phase == 0) { return ""; }
+        return self.ReceiptDirectory() + "/" + ToString(self.Revision) + ".ugcr";
+    }
+
+    // The trusted adapter must prepare and hold a stable private receipt
+    // root (no hostile concurrent ancestor mutation). No implicit mkdir.
+    fn CheckDirectories() -> string {
+        const root = CheckPlainDirectory("ugc-revisions");
+        if (root != "") { return root; }
+        return CheckPlainDirectory(self.ReceiptDirectory());
+    }
+
+    pub fn ReceiptText() -> string {
+        if (self.Phase != 2 && self.Phase != 3 && self.Phase != 6) { return ""; }
+        return "be.ugc.local-revision/1\n" + self.PackageId + "\t" + ToString(self.Revision) +
+            "\t" + self.AuthorId + "\t" + self.ExpectedManifest + "\t" + ToString(self.ExpectedCount) +
+            "\t" + ToString(self.ExpectedBytes) + "\n" + self.CatalogPackage + "\t" +
+            self.CatalogGroup + "\t" + self.CatalogDigest + "\n";
+    }
+
+    // Publish only immutable revision metadata after caller's existing
+    // AssetLibrary import succeeds and its exact verified WAL1 index is supplied.
+    // No overwrite or fallback; no CAS bytes are written by this module.
+    pub fn PublishPrepared(verifiedIndexText: string) -> string {
+        if (self.Phase == 6) { return "CommitUncertain"; }
+        if (self.Phase != 2) { return "InvalidState"; }
+        if (!MatchesAssetLibraryIndex(self.CatalogPackage, self.CatalogGroup, self.CatalogDigest, verifiedIndexText)) {
+            return "CatalogMismatch";
+        }
+        const directoryError = self.CheckDirectories();
+        if (directoryError != "") { return directoryError; }
+        const result = Sys.FsWriteTextNewAtomic(self.ReceiptPath(), self.ReceiptText());
+        if (Json.AsBool(Json.Get(result, "ok"))) {
+            self.Phase = 3;
+            return "Published";
+        }
+        const kind = Json.AsString(Json.Get(result, "kind"));
+        if (kind == "AlreadyExists" || kind == "PermissionDenied" || kind == "SandboxViolation" ||
+            kind == "InvalidPath" || kind == "InvalidLimit" || kind == "Unsupported") { return kind; }
+        // Other errors can arise after the host commit point.
+        self.Phase = 6;
+        return "CommitUncertain";
+    }
+
+    // Reconcile only exact bytes of the desired receipt, with a fixed 4 KiB
+    // read bound. A conflicting or malformed existing receipt cannot be replaced.
+    pub fn ReconcilePrepared(verifiedIndexText: string) -> string {
+        if (self.Phase != 2 && self.Phase != 6) { return "InvalidState"; }
+        if (!MatchesAssetLibraryIndex(self.CatalogPackage, self.CatalogGroup, self.CatalogDigest, verifiedIndexText)) {
+            return "CatalogMismatch";
+        }
+        const directoryError = self.CheckDirectories();
+        if (directoryError != "") { return directoryError; }
+        const result = Sys.FsReadHexLimited(self.ReceiptPath(), 4096);
+        if (!Json.AsBool(Json.Get(result, "ok"))) {
+            const kind = Json.AsString(Json.Get(result, "kind"));
+            if (kind == "NotFound") {
+                self.Phase = 2;
+                return "NotFound";
+            }
+            if (kind == "LimitExceeded") { return "Conflict"; }
+            if (kind == "PermissionDenied" || kind == "SandboxViolation" ||
+                kind == "InvalidPath" || kind == "Unsupported") { return kind; }
+            return "ReadbackUncertain";
+        }
+        if (Json.AsString(Json.Get(result, "value")) != Crypto.HexEncode(self.ReceiptText())) {
+            return "Conflict";
+        }
+        self.Phase = 3;
+        return "Confirmed";
+    }
+}
+
+pub fn CreateLocalImportTransaction(plan: LocalImportPlan) -> LocalImportTransaction {
+    if (!IsValidLocalImportPlan(plan)) {
+        return new LocalImportTransaction {
+            Phase: 0, PackageId: "", AuthorId: "", Revision: 0, ExpectedManifest: "", ExpectedCount: 0,
+            ExpectedBytes: 0, CatalogPackage: "", CatalogGroup: "", CatalogDigest: "",
+            Builder: UgcCore.CreateContentManifestBuilder()
+        };
+    }
+    return new LocalImportTransaction {
+        Phase: 1, PackageId: plan.LocalPackageId, AuthorId: plan.PublicAuthorId, Revision: plan.Revision,
+        ExpectedManifest: plan.ManifestSha256, ExpectedCount: plan.AssetCount, ExpectedBytes: plan.TotalBytes,
+        CatalogPackage: plan.CatalogPackageName, CatalogGroup: plan.CatalogGroupName,
+        CatalogDigest: plan.CatalogIndexSha256, Builder: UgcCore.CreateContentManifestBuilder()
+    };
+}

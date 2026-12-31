@@ -1,0 +1,6 @@
+build/
+.wang/
+*.wbc
+*.tmp
+ugc-revisions/
+ugc-test-alias-target/

@@ -1,0 +1,23 @@
+import "../src/UgcLocal.wang" as Local;
+
+pub const PayloadDigest: string = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+pub const ManifestDigest: string = "eb9516286b44912b2db67609b56e888c4b1ce033b64a0b3c9a2a4bc6bce634b6";
+pub const CatalogDigest: string = "4c66d13d683b5f2b28fd79640c26797472692d30542d20a563a7aa74a30bb9ca";
+pub const AlternateCatalogDigest: string = "10aefb201b7a368ee20ea2cbadc281dc8604963bb5b94f07f71682b91c624a92";
+pub const Catalog: string = "WAL1\tugc-pack\titems\t1.0.0\nitem\tba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad.asset\n";
+pub const AlternateCatalog: string = "WAL1\tugc-pack\titems\t1.0.0\nitem\tba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad.png\n";
+
+pub fn Plan(packageId: string, revision: int64, root: string, catalogDigest: string) -> Local.LocalImportPlan {
+    return new Local.LocalImportPlan {
+        LocalPackageId: packageId, PublicAuthorId: "", Revision: revision, ManifestSha256: root,
+        AssetCount: 1, TotalBytes: 3, CatalogPackageName: "ugc-pack",
+        CatalogGroupName: "items", CatalogIndexSha256: catalogDigest
+    };
+}
+
+pub fn Fill(transaction: Local.LocalImportTransaction) {
+    Assert(transaction.BeginAsset("assets/demo.bin", 3));
+    Assert(transaction.AcceptChunk(0, 3, PayloadDigest, "abc".AsBytes()));
+    Assert(transaction.EndAsset());
+    AssertEq(transaction.Prepare(), "Prepared");
+}

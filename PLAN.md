@@ -1,0 +1,11 @@
+# UGC Local plan
+
+- [x] Separate dependency DAG; Core exact commit, no new language or competing CAS.
+- [x] Single-owner actual chunk verification, Core digest and quota bind, explicit retry/abort/root-mismatch, canonical existing AssetLibrary WAL1 binding.
+- [x] Atomic exclusive immutable metadata revision record, no UGC path into FS, no-follow ordinary directory checks, bounded reconciliation, permission/error/duplicate/conflict states, no overwrite or deletion.
+- [x] Five pure and four small IO test cases, separate private-state/default construction negative fixtures; independent golden hash. Test source is not actual evidence.
+- [x] Exact official Wang 1.1.0 macOS ARM64 and local exact Core source harness; independent review of all 18 input hashes and R2 fixture-only correction; strict 46/2/0, pure 5×3, four IO cases each across three backends with affected Source symlink repair and independent exact receipt/live-link custody, two private-construction/mutation refusals. No physical large data, network or OS permission changes.
+- [ ] Independent installed-v3 dependency acquisition/lock equality and other-target qualification, plus injected uncertain post-commit I/O fault coverage. Do not silently repin or confuse local path test with installed consumer.
+- [ ] Explicit reusable AssetLibrary adapter that proves installed group mapping/whole-file hash/object closure against manifest, bounded held readers and chunk replay from immutable verified CAS, no duplicate storage/parser or false receipt authority. Integration with engine package exports requires reviewed compatible dependency root; current slice only binds adapter-supplied verified bytes.
+- [ ] Local bounded import/export envelope codec, larger streamed catalog adapter (existing catalog cap 16 MiB), persistent import cursor/transaction journal, multi-object atomic publish with crash recovery and index lock/GC reachability. Avoid giant test files; logical offset/malformed archive fixtures.
+- [ ] Independent latest revision pointer under exclusive lock with CAS, safe rollback/tombstones, local quotas, explicit data schemas and offline authoring/editor support. Never execute uploaded scripts or treat local metadata as publisher authority.
